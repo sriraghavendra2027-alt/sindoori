@@ -6,9 +6,13 @@
 <meta name="theme-color" content="#7a0f1f">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Sindoori Accessories</title>
-<meta name="claude:search" content="A mobile-first shop management app for a women's jewellery and accessories store. The owner records sales bills, stock purchases from suppliers and expenses, tracks inventory, and sees daily and monthly profit and loss with charts and exportable reports. Sindoor red, maroon and gold on cream, like a point-of-sale and inventory system for a small retail boutique.">
+<meta name="description" content="Shop management for Sindoori Accessories, Vikarabad: sales bills, stock, purchases, expenses and profit and loss.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<script src="config.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=Marcellus&family=Mulish:wght@400;600;700;800&display=swap" rel="stylesheet">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#fbf6ee,#160b0e);--card:light-dark(#fff,#23131a);--line:light-dark(#eadcc6,#3b2229);--ink:light-dark(#2b1316,#f5e9d6);--mute:light-dark(#7a625d,#bda797);--red:light-dark(#c8102e,#ff5c6c);--maroon:light-dark(#7a0f1f,#420b16);--gold:light-dark(#a87b12,#e5c262);--gold2:#d9b44a;--beige:light-dark(#f4e9d6,#2d1a20);--ok:light-dark(#18703f,#62d49c);--warn:light-dark(#a8510a,#f6a65a);--shadow:0 1px 2px rgb(60 20 20/.06),0 4px 14px rgb(60 20 20/.06)}
@@ -299,20 +303,36 @@ function applyDoc(path,data){const[c,id]=path.split('/');if(!S[c])return;if(data
 async function writeDoc(path,data){data=structuredClone(data);if(LS.ok)await idb('docs','readwrite',s=>{s.put(data,path)});applyDoc(path,data);askPersist()}
 async function removeDoc(path){if(LS.ok)await idb('docs','readwrite',s=>{s.delete(path)});applyDoc(path,undefined)}
 function getDoc(path){const[c,id]=path.split('/');const v=S[c]?.[id];return v===undefined?{}:structuredClone(v)}
-function tx(path,fn){return queue(async()=>{const cur=getDoc(path);const out=fn(cur);await writeDoc(path,cur);return out})}
-const putDoc=(path,data)=>queue(()=>writeDoc(path,data));
-const delDoc=path=>queue(()=>removeDoc(path));
+/* shared mode: Supabase (set in config.js) */
+const CFG=window.SINDOORI_CONFIG||{},REMOTE=!!(CFG.supabaseUrl&&CFG.supabaseAnonKey&&!/YOUR-/.test(CFG.supabaseUrl+CFG.supabaseAnonKey));
+let sb=null,me=null;const AUTH={recover:false};
+const netErr=e=>new Error(!navigator.onLine||/fetch|network/i.test(e?.message||'')?'No internet connection. This entry was not saved — try again when you are online.':(e?.message||'Saving failed.'));
+async function rtx(path,fn){
+  for(let i=0;i<6;i++){
+    const{data:row,error}=await sb.from('docs').select('data,version').eq('path',path).maybeSingle();if(error)throw netErr(error);
+    const cur=row?structuredClone(row.data):{};const out=fn(cur);
+    if(!row){const{error:e}=await sb.from('docs').insert({path,data:cur,version:1,updated_by:me?.email||null});if(!e){applyDoc(path,cur);return out}if(e.code!=='23505')throw netErr(e)}
+    else{const{data:u,error:e}=await sb.from('docs').update({data:cur,version:row.version+1,updated_at:new Date().toISOString(),updated_by:me?.email||null}).eq('path',path).eq('version',row.version).select('path');if(e)throw netErr(e);if(u?.length){applyDoc(path,cur);return out}}
+    await sleep(150+Math.random()*350)}
+  throw new Error('Several people are saving at the same moment. Please tap save again.')}
+async function loadRemote(){const all=[];for(let f=0;;f+=1000){const{data,error}=await sb.from('docs').select('path,data').order('path').range(f,f+999);if(error)throw netErr(error);all.push(...data);if(data.length<1000)break}
+  for(const c of COLS)S[c]={};all.forEach(r=>{const[c,id]=r.path.split('/');if(S[c])S[c][id]=r.data});S.ver++}
+function tx(path,fn){return queue(()=>REMOTE?rtx(path,fn):(async()=>{const cur=getDoc(path);const out=fn(cur);await writeDoc(path,cur);return out})())}
+const putDoc=(path,data)=>tx(path,cur=>{for(const k of Object.keys(cur))delete cur[k];Object.assign(cur,structuredClone(data))});
+const delDoc=path=>queue(async()=>{if(REMOTE){const{error}=await sb.from('docs').delete().eq('path',path);if(error)throw netErr(error);applyDoc(path,undefined)}else await removeDoc(path)});
 let asked=0;async function askPersist(){if(asked)return;asked=1;try{LS.persist=await navigator.storage?.persisted?.()||await navigator.storage?.persist?.()||false}catch{LS.persist=false}}
 /* photos */
 const IMGS=new Map();
-async function saveImage(blob){const id=uid('IMG');if(LS.ok)await idb('images','readwrite',s=>{s.put(blob,id)});IMGS.set(id,URL.createObjectURL(blob));return id}
-async function imgURL(id){if(IMGS.has(id))return IMGS.get(id);if(!LS.ok)return null;const b=await idb('images','readonly',s=>s.get(id)).catch(()=>null);if(!b)return null;const u=URL.createObjectURL(b);IMGS.set(id,u);return u}
+async function putImage(id,blob){if(REMOTE){const{error}=await sb.storage.from('images').upload(id+'.jpg',blob,{contentType:blob.type||'image/jpeg',upsert:true});if(error)throw netErr(error)}else if(LS.ok)await idb('images','readwrite',s=>{s.put(blob,id)});IMGS.set(id,URL.createObjectURL(blob))}
+async function getImage(id){try{if(REMOTE){const{data,error}=await sb.storage.from('images').download(id+'.jpg');return error?null:data}return LS.ok?await idb('images','readonly',s=>s.get(id)):null}catch{return null}}
+async function saveImage(blob){const id=uid('IMG');await putImage(id,blob);return id}
+async function imgURL(id){if(IMGS.has(id))return IMGS.get(id);const b=await getImage(id);if(!b)return null;const u=URL.createObjectURL(b);IMGS.set(id,u);return u}
 function hydrate(){for(const el of document.querySelectorAll('img[data-img]:not([src])')){const id=el.dataset.img;el.src='data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';imgURL(id).then(u=>{if(u)el.src=u;else el.alt='Photo missing'})}}
 new MutationObserver(hydrate).observe(document.documentElement,{childList:true,subtree:true});
 const b2d=b=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(b)});
 const d2b=d=>{const[h,x]=d.split(',');const bin=atob(x),u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return new Blob([u],{type:(h.match(/data:([^;]+)/)||[])[1]||'image/jpeg'})};
 const nextId=p=>tx('meta/counters',c=>{c[p]=(c[p]||0)+1;return p+'-'+String(c[p]).padStart(4,'0')});
-const audit=msg=>({at:nowISO(),msg});
+const audit=msg=>me?.email?{at:nowISO(),msg,by:me.email}:{at:nowISO(),msg};
 async function dayTx(date,fn,msg){const t=today();const r=await tx('days/'+date,d=>{const o=fn(d);if(msg&&date===t)(d.audit??=[]).push(audit(msg));return o});if(msg&&date!==t)await log(msg);return r}
 const log=msg=>tx('days/'+today(),d=>{(d.audit??=[]).push(audit(msg))});
 function findIn(d,kind,id){const l=d[kind]||[];const i=l.findIndex(x=>x.id===id);if(i<0)throw new Error('Record not found — it may have been changed on another device.');return l[i]}
@@ -400,7 +420,7 @@ function vDash(){const x=D(),t=today(),[a,b]=R('dash','today'),p=PL(a,b),m=PL(t.
     chart($('#c-month'),ms.map(mlab),[{name:'Net sales',c:CC[0],v:pm.map(q=>q.net)}]);
     chart($('#c-pl'),ms.map(mlab),[{name:'Gross profit',c:CC[1],v:pm.map(q=>q.gp)},{name:'Net profit',c:'var(--ok)',neg:'var(--red)',v:pm.map(q=>q.np)}]);
     chart($('#c-svp'),ms.map(mlab),[{name:'Sales',c:CC[0],v:pm.map(q=>q.net)},{name:'Purchases',c:CC[2],v:pm.map(q=>q.pur)}])});
-  return `${backupDue()?`<div class="banner" style="margin-bottom:14px;border-color:var(--red)"><span><b>Save a backup.</b> Your shop data is only on this phone. ${esc(backupNote())}</span><button class="btn sm pri" data-a="backup">Save backup to phone</button></div>`:''}${!LS.ok?`<div class="banner" style="margin-bottom:14px;border-color:var(--red)"><span><b class="r">Not saving!</b> This browser blocks storage, so entries vanish when the app closes. Open it in Chrome or Safari.</span></div>`:''}${sample?`<div class="banner" style="margin-bottom:14px"><span><span class="pill smp">Sample data</span> This shop is showing demonstration products and transactions. Remove them before you start real business.</span><button class="btn sm" data-a="nav" data-r="shop-settings">Remove sample data</button></div>`:''}
+  return `${backupDue()?`<div class="banner" style="margin-bottom:14px;border-color:var(--red)"><span><b>Save a backup.</b> ${REMOTE?'Keep your own copy of the shop data.':'Your shop data is only on this phone.'} ${esc(backupNote())}</span><button class="btn sm pri" data-a="backup">Save backup file</button></div>`:''}${!LS.ok?`<div class="banner" style="margin-bottom:14px;border-color:var(--red)"><span><b class="r">Not saving!</b> This browser blocks storage, so entries vanish when the app closes. Open it in Chrome or Safari.</span></div>`:''}${sample?`<div class="banner" style="margin-bottom:14px"><span><span class="pill smp">Sample data</span> This shop is showing demonstration products and transactions. Remove them before you start real business.</span><button class="btn sm" data-a="nav" data-r="shop-settings">Remove sample data</button></div>`:''}
   <section class="hero"><svg class="orn" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 6c22 16 34 32 34 48a34 34 0 0 1-68 0C16 38 28 22 50 6z" fill="none" stroke="#f6dc8e" stroke-width="2"/><path d="M50 26c12 9 18 18 18 27a18 18 0 0 1-36 0c0-9 6-18 18-27z" fill="none" stroke="#f6dc8e" stroke-width="2"/><circle cx="50" cy="56" r="7" fill="#f6dc8e"/></svg>
     <div><p>Namaste! Today is ${dmy(t)}</p><h1>Today’s sales</h1><div class="big">${esc(rs(T.net))}</div><p>${T.bills} bill${T.bills===1?'':'s'} · ${nf(T.units)} item${T.units===1?'':'s'} sold · net profit ${esc(rs(T.np))}</p></div>
     <div class="hk"><div><small>Today’s purchases</small><b>${esc(rs(T.pur))}</b></div><div><small>Today’s expenses</small><b>${esc(rs(T.opex))}</b></div><div><small>Today’s gross profit</small><b>${esc(rs(T.gp))}</b></div><div><small>Today’s net profit</small><b>${esc(rs(T.np))}</b></div></div></section>
@@ -729,8 +749,8 @@ function vReports(){const rp=REPORTS.find(r=>r.id===U.rep);
 /* ---------- exports ---------- */
 const libs={};
 const load=src=>libs[src]??=new Promise((res,rej)=>{const s=document.createElement('script');s.src=src;s.onload=res;s.onerror=()=>{delete libs[src];rej(new Error('Could not load the export tool. Check your internet connection.'))};document.head.append(s)});
-const JSPDF='https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',AUTOT='https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js',XLSX_URL='https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
-async function save(filename,data){if(!dl){toast('Downloads are not available in this view. Open the app in Claude to download.',1);return false}
+const JSPDF='vendor/jspdf.umd.min.js',AUTOT='vendor/jspdf.plugin.autotable.min.js',XLSX_URL='vendor/xlsx.full.min.js';
+async function save(filename,data){if(!dl){try{const blob=data instanceof Blob?data:new Blob([data],{type:filename.endsWith('.json')?'application/json':'application/octet-stream'});const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);toast('Download started');return true}catch{toast('Download failed.',1);return false}}
   try{await dl.save({filename,data});toast('Saved to your phone');return true}catch(e){if(e?.code!=='declined')toast(e?.code==='host_unavailable'?'This app cannot save files here. Open it in a browser to download.':(e?.message||'Download failed.'),1)}}
 const fname=(t,ext)=>`${t.replace(/[^A-Za-z0-9 _-]/g,'').trim().replace(/\s+/g,'-')}-${dmy(today())}.${ext}`;
 async function pdfTable(title,sub,cols,rows,foot){await load(JSPDF);await load(AUTOT);const{jsPDF}=window.jspdf;const doc=new jsPDF({orientation:cols.length>6?'landscape':'portrait',unit:'pt',format:'a4'});const h=shop(),W=doc.internal.pageSize.getWidth();
@@ -789,11 +809,13 @@ function vSet(){const h=S.meta.settings||{},x=D();post.push(showUsage);const n=O
   return `<div class="sh2"><h2>Settings</h2></div>
   <div class="grid2"><form class="card frm" id="setf"><h3>Shop details</h3><label>Shop name<input name="name" id="st-name" maxlength="60" value="${esc(h.name||'Sindoori Accessories')}"></label><label>Address<input name="addr" id="st-addr" maxlength="150" value="${esc(h.addr||'Vikarabad, Rangareddy District, Telangana')}"></label><div class="g2"><label>Phone<input name="phone" id="st-phone" type="tel" maxlength="15" value="${esc(h.phone)}"></label><label>GSTIN <small>optional</small><input name="gst" id="st-gst" maxlength="15" value="${esc(h.gst)}"></label></div><label>Receipt footer<input name="foot" id="st-foot" maxlength="120" value="${esc(h.foot||'Thank you for shopping with us! Please visit again.')}"></label><label>Default low-stock alert quantity<input name="minDefault" id="st-min" type="number" min="0" step="1" value="${h.minDefault??3}"></label><button class="btn pri" id="set-save">Save shop details</button></form>
   <div class="card"><h3>Sample data</h3>${hasSample()?`<p>${n} sample products and their demonstration sales, purchases, expenses and stock entries are loaded. They are marked <span class="pill smp">Sample</span>. Remove them before you start recording real business; your own entries are kept.</p><button class="btn dan" data-a="rm-sample">Remove all sample data</button>`:'<p class="muted">No sample data. Everything here is your real business data.</p>'}
-  <h3 style="margin-top:18px">Backup & restore</h3><p class="small">Your data is stored <b>only on this phone</b>, inside this browser. It is not in the cloud. Clearing browser data, reinstalling the app or losing the phone erases it, so save a backup file regularly and keep a copy somewhere else (Google Drive or WhatsApp to yourself).</p><p class="small muted">${backupNote()}</p><div class="btns"><button class="btn gold" data-a="backup">Download backup (.json)</button><button class="btn" data-a="xlsx-all">Export to Excel</button><label class="btn">Restore from backup<input type="file" accept="application/json,.json" hidden id="restore"></label></div>
-  <h3 style="margin-top:18px">Storage on this phone</h3><p class="small">${storageNote()}</p><p class="small muted" id="st-usage"></p>
-  <h3 style="margin-top:18px">Security</h3><p class="small">Anyone who can open this phone and this app can see and change the shop’s data, so keep a screen lock on the phone. Data is not shared with any other device. Every sale, purchase, return, cancellation, payment and stock change is timestamped and written to the activity log below; sales and purchases are never edited in place — they are cancelled or returned with a reason.</p></div></div>
-  <div class="card" style="margin-top:14px"><h3>Activity log</h3><p class="small muted">Latest 100 entries. The full log is in the Excel export.</p>${x.audit.length?`<div class="scroll"><table><tbody>${x.audit.slice(0,100).map(a=>`<tr><td style="white-space:nowrap">${dt(a.at)}</td><td>${esc(a.msg)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">Nothing yet.</p>'}</div>`}
-function storageNote(){return LS.ok?(LS.persist?'Saved in this phone’s browser storage. The phone has agreed to keep it even when space runs low.':'Saved in this phone’s browser storage. The phone may still clear it if storage runs very low, so keep backups.'):'⚠ This browser is not letting the app save anything. Entries disappear when you close the app. Open it in Chrome or Safari, or save a backup before closing.'}
+  <h3 style="margin-top:18px">Backup & restore</h3><p class="small">${REMOTE?'Your data is kept online. Save a backup file every month as an extra copy you control.':'Your data is stored <b>only on this phone</b>, inside this browser. Clearing browser data, reinstalling or losing the phone erases it, so save a backup file regularly and keep a copy somewhere else (Google Drive or WhatsApp to yourself).'}</p><p class="small muted">${backupNote()}</p><div class="btns"><button class="btn gold" data-a="backup">Download backup (.json)</button><button class="btn" data-a="xlsx-all">Export to Excel</button><label class="btn">Restore from backup<input type="file" accept="application/json,.json" hidden id="restore"></label></div>
+  <h3 style="margin-top:18px">${REMOTE?'Where data is saved':'Storage on this phone'}</h3><p class="small">${storageNote()}</p><p class="small muted" id="st-usage"></p>
+  ${REMOTE?`<h3 style="margin-top:18px">Account</h3><p class="small">Signed in as <b>${esc(me?.email)}</b>.</p><div class="btns"><button class="btn" data-a="chg-pass">Change password</button><button class="btn dan" data-a="sign-out">Sign out</button></div>`:''}
+  <h3 style="margin-top:18px">Install on your phone</h3><p class="small">${installNote()}</p>${INST.ev?'<button class="btn gold" data-a="install">Install app</button>':''}
+  <h3 style="margin-top:18px">Security</h3><p class="small">${REMOTE?'Only people with an account in your Supabase project can sign in, and every saved entry records who made it. Turn off public sign-ups in Supabase so only accounts you create can open the shop.':'Anyone who can open this phone and this app can see and change the shop’s data, so keep a screen lock on the phone. Data is not shared with any other device.'} Every sale, purchase, return, cancellation, payment and stock change is timestamped and written to the activity log below; sales and purchases are never edited in place — they are cancelled or returned with a reason.</p></div></div>
+  <div class="card" style="margin-top:14px"><h3>Activity log</h3><p class="small muted">Latest 100 entries. The full log is in the Excel export.</p>${x.audit.length?`<div class="scroll"><table><tbody>${x.audit.slice(0,100).map(a=>`<tr><td style="white-space:nowrap">${dt(a.at)}</td><td>${esc(a.msg)}${a.by?`<br><small class="muted">${esc(a.by)}</small>`:''}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">Nothing yet.</p>'}</div>`}
+function storageNote(){if(REMOTE)return 'Saved in your shop’s online database (Supabase). Everyone signed in sees the same products, bills and stock, live on every phone and computer.';return LS.ok?(LS.persist?'Saved in this phone’s browser storage. The phone has agreed to keep it even when space runs low.':'Saved in this phone’s browser storage. The phone may still clear it if storage runs very low, so keep backups.'):'⚠ This browser is not letting the app save anything. Entries disappear when you close the app. Open it in Chrome or Safari, or save a backup before closing.'}
 function backupNote(){const b=S.meta.backup?.at;return b?`Last backup saved ${dt(b)}.`:'No backup saved yet.'}
 async function showUsage(){try{const e=await navigator.storage?.estimate?.();const el=$('#st-usage');if(e&&el)el.textContent=`Using ${(e.usage/1048576).toFixed(1)} MB of about ${(e.quota/1048576/1024).toFixed(1)} GB available.`}catch{}}
 async function removeSample(btn){if(!await ask({title:'Remove sample data?',msg:'This deletes every record marked Sample (products, sales, purchases, expenses, stock entries, suppliers and customers). Your own records stay. This cannot be undone.',ok:'Remove sample data',danger:1}))return;
@@ -809,14 +831,19 @@ async function restore(file){let j;try{j=JSON.parse(await file.text())}catch{ret
   if(j?.app!=='sindoori-accessories'||!j.docs)return toast('That file is not a Sindoori Accessories backup.',1);
   const paths=Object.keys(j.docs);if(!await ask({title:'Restore backup?',msg:`This writes ${paths.length} records from the backup made on ${dt(j.exportedAt)}. Records with the same IDs are replaced; anything added since the backup stays.`,ok:'Restore',danger:1}))return;
   run(null,async()=>{let n=0;for(const p of paths){if(!/^(products|suppliers|customers|days|meta)\/[\w.~:@+-]+$/.test(p))continue;await putDoc(p,j.docs[p]);n++}
-    let m=0;for(const[id,d]of Object.entries(j.images||{})){if(!/^[\w-]+$/.test(id)||!/^data:image\//.test(d))continue;const b=d2b(d);if(LS.ok)await idb('images','readwrite',s=>{s.put(b,id)});IMGS.set(id,URL.createObjectURL(b));m++}
+    let m=0;for(const[id,d]of Object.entries(j.images||{})){if(!/^[\w-]+$/.test(id)||!/^data:image\//.test(d))continue;await putImage(id,d2b(d));m++}
     await log(`Restored ${n} records and ${m} photos from backup`);toast(`Restored ${n} records and ${m} photos`)})}
 
-function vWelcome(){return `<section class="hero" style="grid-template-columns:1fr"><div><p>Welcome to</p><h1>Sindoori Accessories</h1><p style="margin-top:8px">Your shop’s products, bills, purchases and expenses will be saved on this phone.</p></div></section>
+function vWelcome(){return `<section class="hero" style="grid-template-columns:1fr"><div><p>Welcome to</p><h1>Sindoori Accessories</h1><p style="margin-top:8px">${REMOTE?'Your shop is empty. Choose how to begin — everyone signed in will see the same data.':'Your shop’s products, bills, purchases and expenses will be saved on this phone.'}</p></div></section>
   ${LS.ok?'':`<div class="banner" style="margin-top:14px;border-color:var(--red)"><span><b class="r">This browser is not letting the app save.</b> Anything you enter disappears when you close it. Open the app in Chrome or Safari on your phone.</span></div>`}
   <div class="grid2" style="margin-top:16px"><div class="card"><h3>Try it first</h3><p class="small muted">Loads 18 sample products with seven weeks of sales, purchases and expenses, all marked “Sample”. Remove them from Settings when you are ready.</p><button class="btn gold full" data-a="start-sample">Try it with sample data</button></div>
   <div class="card"><h3>Start my shop</h3><p class="small muted">Begin with an empty shop and add your own products.</p><button class="btn pri full" data-a="start-empty">Start with my own data</button></div>
-  <div class="card"><h3>Restore</h3><p class="small muted">Moving to a new phone? Open a backup file you saved earlier.</p><label class="btn full">Restore from backup file<input type="file" accept="application/json,.json" hidden id="restore"></label></div></div>`}
+  <div class="card"><h3>Restore</h3><p class="small muted">Have a backup file from before? Open it to bring everything back.</p><label class="btn full">Restore from backup file<input type="file" accept="application/json,.json" hidden id="restore"></label></div></div>`}
+function vLogin(){return `<section class="hero" style="grid-template-columns:1fr"><div><p>Welcome to</p><h1>Sindoori Accessories</h1><p style="margin-top:8px">Sign in to open the shop.</p></div></section>
+  <form class="card frm" id="loginf" style="max-width:460px;margin:16px auto" novalidate><label>Email<input name="email" id="lg-email" type="email" autocomplete="username" required></label><label>Password<input name="password" id="lg-pass" type="password" autocomplete="current-password" required></label><button class="btn pri full" id="lg-btn">Sign in</button><button type="button" class="btn full" data-a="forgot">Forgot password?</button><p class="small muted" style="margin:0">Accounts are created by the shop owner. Ask the owner if you don’t have one.</p></form>`}
+function vReset(){return `<form class="card frm" id="resetf" style="max-width:460px;margin:24px auto"><h2>Set a new password</h2><label>New password<input name="p1" type="password" autocomplete="new-password" minlength="8" required></label><label>Type it again<input name="p2" type="password" autocomplete="new-password" minlength="8" required></label><button class="btn pri full" id="rs-btn">Save new password</button></form>`}
+const INST={ev:null};addEventListener('beforeinstallprompt',e=>{e.preventDefault();INST.ev=e;schedule()});
+function installNote(){if(matchMedia('(display-mode: standalone)').matches)return 'The app is installed on this device.';if(/iPhone|iPad|iPod/.test(navigator.userAgent))return 'On iPhone: open this page in Safari, tap the Share button, then “Add to Home Screen”.';return INST.ev?'Add the app to your home screen to open it like any other app.':'On Android: open the browser menu (⋮) and tap “Install app” or “Add to Home screen”.'}
 function backupDue(){const real=Object.values(S.products).some(p=>!p.sample)||Object.values(S.days).some(d=>(d.sales||[]).some(r=>!r.sample));if(!real)return false;const b=S.meta.backup?.at;return !b||Date.now()-new Date(b)>7*864e5}
 /* ---------- nav & render ---------- */
 let route='dashboard',post=[];
@@ -824,7 +851,10 @@ function navHTML(){const isMore=MORE.includes(route);return ['dashboard','produc
 function render(){
   const ae=document.activeElement,fid=ae?.id&&$('#view').contains(ae)?ae.id:null,sel=fid?[ae.selectionStart,ae.selectionEnd]:null;
   ro.disconnect();post=[];
-  if(!LS.ready)$('#view').innerHTML=`<div class="empty" style="margin-top:30px">Opening your shop…</div>`;
+  if(REMOTE&&AUTH.recover)$('#view').innerHTML=vReset();
+  else if(REMOTE&&LS.ready&&!me)$('#view').innerHTML=vLogin();
+  else if(S.err)$('#view').innerHTML=`<div class="empty" style="margin-top:30px"><h2>Can’t reach the shop data</h2><p>${esc(S.err)}</p><button class="btn pri" data-a="retry">Try again</button></div>`;
+  else if(!LS.ready)$('#view').innerHTML=`<div class="empty" style="margin-top:30px">Opening your shop…</div>`;
   else if(!COLS.some(c=>Object.keys(S[c]).length))$('#view').innerHTML=vWelcome();
   else $('#view').innerHTML=(VIEWS[route]||vDash)();
   $('#bn').innerHTML=navHTML();
@@ -833,7 +863,8 @@ function render(){
   $('#dl-sup').innerHTML=Object.values(S.suppliers).map(s=>`<option value="${esc(s.name)}">`).join('');
   $('#dl-cus').innerHTML=Object.values(S.customers).map(c=>`<option value="${esc(c.name)}">`).join('');
   $('#dl-cusph').innerHTML=Object.values(S.customers).filter(c=>c.phone).map(c=>`<option value="${esc(c.phone)}">${esc(c.name)}</option>`).join('');
-  const sy=$('#sync');sy.className='sync'+(LS.ready&&!LS.ok?' bad':LS.ready?' on':'');sy.lastElementChild.textContent=!LS.ready?'Opening…':LS.ok?'Saved on phone':'Not saving!';
+  const sy=$('#sync');if(REMOTE){const off=!navigator.onLine;sy.className='sync'+(off||S.err?' bad':LS.live?' on':'');sy.lastElementChild.textContent=off?'Offline':!me?'Signed out':LS.live?'Live':'Connecting…'}
+  else{sy.className='sync'+(LS.ready&&!LS.ok?' bad':LS.ready?' on':'');sy.lastElementChild.textContent=!LS.ready?'Opening…':LS.ok?'Saved on phone':'Not saving!'}
 }
 const VIEWS={dashboard:vDash,products:vProducts,purchases:vPurchases,sales:vSales,inventory:vInv,expenses:vExp,'profit-loss':vPL,reports:vReports,suppliers:vSup,customers:vCus,'shop-settings':vSet};
 let rq=0;const schedule=()=>{if(rq)return;rq=requestAnimationFrame(()=>{rq=0;render()})};
@@ -879,12 +910,17 @@ const A={
   sup:d=>openSup(d.id),'sup-form':d=>supForm(d.id),cus:d=>openCus(d.id),'cus-form':d=>cusForm(d.id),
   backup:async(d,b)=>{b.disabled=true;try{const docs={};for(const c of COLS)for(const[id,v]of Object.entries(S[c]))docs[c+'/'+id]=v;
     const ids=new Set();Object.values(S.products).forEach(p=>(p.images||[]).forEach(i=>ids.add(i)));for(const dd of Object.values(S.days)){(dd.purchases||[]).forEach(p=>p.bill&&ids.add(p.bill));(dd.expenses||[]).forEach(e=>e.bill&&ids.add(e.bill))}
-    const images={};for(const id of ids){const u=LS.ok?await idb('images','readonly',s=>s.get(id)).catch(()=>null):null;if(u)images[id]=await b2d(u)}
+    const images={};for(const id of ids){const u=await getImage(id);if(u)images[id]=await b2d(u)}
     const ok=await save(`Sindoori-Accessories-backup-${dmy(today())}.json`,JSON.stringify({app:'sindoori-accessories',version:2,exportedAt:nowISO(),docs,images}));
     if(ok)await putDoc('meta/backup',{at:nowISO()})}catch(e){toast(e.message||'Backup failed.',1)}b.disabled=false},
   'start-sample':async(d,b)=>{b.disabled=true;b.textContent='Loading…';try{const r=await fetch('seed.json');if(!r.ok)throw new Error('Could not load the sample data.');const j=await r.json();for(const[p,v]of Object.entries(j))await putDoc(p,v);toast('Sample shop loaded')}catch(e){toast(e.message,1);b.disabled=false;b.textContent='Try it with sample data'}},
   'start-empty':async()=>{await putDoc('meta/settings',{name:'Sindoori Accessories',addr:'Vikarabad, Rangareddy District, Telangana',phone:'',gst:'',foot:'Thank you for shopping with us! Please visit again.',minDefault:3});await log('Started a new shop');go('products')},
-  'rm-sample':(d,b)=>removeSample(b)};
+  'rm-sample':(d,b)=>removeSample(b),
+  retry:()=>{S.err='';LS.ready=false;render();startRemote()},
+  install:async()=>{if(!INST.ev)return;INST.ev.prompt();try{await INST.ev.userChoice}catch{}INST.ev=null;render()},
+  forgot:async()=>{const em=await ask({title:'Reset password',msg:'We will email you a link to set a new password.',ok:'Send link',reason:'Your email address'});if(!em)return;const{error}=await sb.auth.resetPasswordForEmail(em,{redirectTo:location.origin+location.pathname});toast(error?error.message:'If that email has an account, a reset link is on its way.',!!error)},
+  'chg-pass':()=>{AUTH.recover=true;render();scrollTo(0,0)},
+  'sign-out':async()=>{if(!await ask({title:'Sign out?',msg:'You will need your email and password to open the shop again.',ok:'Sign out'}))return;await sb.auth.signOut();me=null;for(const c of COLS)S[c]={};S.ver++;render()}};
 document.addEventListener('click',e=>{const t=e.target.closest('[data-a]');if(!t)return;const f=A[t.dataset.a];if(f){e.preventDefault();f(t.dataset,t)}});
 document.addEventListener('input',e=>{const t=e.target;if(t.dataset.u&&t.type==='search'){U[t.dataset.u]=t.value;render()}});
 document.addEventListener('change',e=>{const t=e.target;
@@ -893,18 +929,32 @@ document.addEventListener('change',e=>{const t=e.target;
   if(t.dataset.ra){U.ranges[t.dataset.ra].a=t.value||today();render()}
   if(t.dataset.rb){U.ranges[t.dataset.rb].b=t.value||today();render()}
   if(t.id==='restore'&&t.files[0]){restore(t.files[0]);t.value=''}});
-document.addEventListener('submit',e=>{if(e.target.id!=='setf')return;e.preventDefault();const v=fv(e.target);
+document.addEventListener('submit',async e=>{
+  if(e.target.id==='loginf'){e.preventDefault();const v=fv(e.target),b=$('#lg-btn');if(!v.email||!v.password)return toast('Enter your email and password.',1);b.disabled=true;b.textContent='Signing in…';
+    const{data,error}=await sb.auth.signInWithPassword({email:v.email.trim(),password:v.password});if(error){toast(/invalid/i.test(error.message)?'Wrong email or password.':netErr(error).message,1);b.disabled=false;b.textContent='Sign in';return}
+    me=data.user;LS.ready=false;render();startRemote();return}
+  if(e.target.id==='resetf'){e.preventDefault();const v=fv(e.target);if(v.p1.length<8)return toast('Use at least 8 characters.',1);if(v.p1!==v.p2)return toast('The two passwords don’t match.',1);
+    const{error}=await sb.auth.updateUser({password:v.p1});if(error)return toast(error.message,1);AUTH.recover=false;toast('Password changed');history.replaceState(null,'',location.pathname+'#dashboard');render();return}
+  if(e.target.id!=='setf')return;e.preventDefault();const v=fv(e.target);
   run($('#set-save'),async()=>{await putDoc('meta/settings',{...(S.meta.settings||{}),name:v.name.trim()||'Sindoori Accessories',addr:v.addr.trim(),phone:v.phone.trim(),gst:v.gst.trim().toUpperCase(),foot:v.foot.trim(),minDefault:Math.max(0,Math.round(N(v.minDefault)))});await log('Updated shop settings')},'Settings saved')});
 
 /* ---------- boot ---------- */
 async function boot(){
   const h=location.hash.slice(1);if(VIEWS[h])route=h;render();
   window.claude?.use?.('downloads').then(d=>{dl=d}).catch(()=>{});
+  if('serviceWorker'in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+  addEventListener('online',schedule);addEventListener('offline',schedule);
+  if(REMOTE){LS.ok=true;
+    try{await load('vendor/supabase.js');sb=supabase.createClient(CFG.supabaseUrl,CFG.supabaseAnonKey)}catch(e){S.err='Could not start the online database. Check config.js and your internet connection.';LS.ready=true;render();return}
+    sb.auth.onAuthStateChange((ev,ses)=>{if(ev==='PASSWORD_RECOVERY'){AUTH.recover=true;me=ses?.user||me;render()}if(ev==='SIGNED_OUT'){me=null;render()}});
+    const{data}=await sb.auth.getSession();me=data?.session?.user||null;if(me)await startRemote();else{LS.ready=true;render()}
+    addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&me&&LS.ready)loadRemote().then(schedule).catch(()=>{})});return}
   try{LS.idb=await idbOpen();const[keys,vals]=await idb('docs','readonly',s=>{const k=s.getAllKeys(),v=s.getAll();return{get result(){return[k.result,v.result]}}});
     keys.forEach((k,i)=>{const[c,id]=String(k).split('/');if(S[c])S[c][id]=vals[i]});LS.ok=true;try{LS.persist=await navigator.storage?.persisted?.()}catch{}}
   catch(e){console.error(e);LS.ok=false;LS.err=e?.message||''}
   LS.ready=true;S.ver++;render();
 }
+async function startRemote(){try{await loadRemote();if(!startRemote.ch){startRemote.ch=sb.channel('docs-live').on('postgres_changes',{event:'*',schema:'public',table:'docs'},p=>{if(p.eventType==='DELETE')applyDoc(p.old.path,undefined);else applyDoc(p.new.path,p.new.data)}).subscribe(st=>{LS.live=st==='SUBSCRIBED';schedule()})}S.err=''}catch(e){S.err=e.message}LS.ready=true;render()}
 boot();
 }
 </script>
